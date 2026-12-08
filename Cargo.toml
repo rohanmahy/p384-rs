@@ -1,0 +1,38 @@
+[package]
+name = "p384-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, constant-time, no_std P-384: ECDSA (SHA-384) and RFC 9180 DHKEM(P-384, HKDF-SHA384)"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+exclude = ["tests/vectors/*.json"]
+
+[features]
+default = []
+# Force the portable 64-bit field backend even where asm / SIMD128 is available.
+portable = []
+# Implement std::error::Error for Error.
+std = []
+# Expose low-level operations (prehash sign/verify with explicit k, raw ECDH, base-point mult).
+hazmat = []
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"
+hex = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "p384"
+harness = false
+
+[profile.release]
+codegen-units = 1
+lto = true
+
+[profile.bench]
+codegen-units = 1
+lto = true
