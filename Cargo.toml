@@ -36,3 +36,8 @@ lto = true
 [profile.bench]
 codegen-units = 1
 lto = true
+
+[lints.rust]
+# `--cfg p384_x86_no_adx` disables the runtime BMI2/ADX dispatch on x86_64 so the
+# baseline asm can be tested on hardware that has ADX (used by CI).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(p384_x86_no_adx)"] }

@@ -1,0 +1,104 @@
+# Correctness tests on real x86_64 hardware (GitHub-hosted runners: Intel or AMD, with
+# BMI2/ADX). Every field-backend path is exercised:
+#   adx-dispatch   default build; runtime CPUID dispatch selects the BMI2/ADX asm
+#   adx-static     -C target-feature=+bmi2,+adx: ADX asm selected at compile time
+#   baseline       --cfg p384_x86_no_adx: baseline mul/adc asm on ADX hardware
+#   portable       portable u128 backend
+#   debug          default build without optimizations (overflow checks, debug asserts)
+# The x86_64 unit tests also check the baseline and ADX asm directly against the portable
+# code in every configuration where both are compiled.
+
+name: Tests (x86_64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-x86_64-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  test:
+    name: test (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: adx-dispatch
+            rustflags: ""
+            args: --release --features std,hazmat
+            needs_adx: true
+          - name: adx-static
+            rustflags: -C target-feature=+bmi2,+adx
+            args: --release --features std,hazmat
+            needs_adx: true
+          - name: baseline
+            rustflags: --cfg p384_x86_no_adx
+            args: --release --features std,hazmat
+            needs_adx: false
+          - name: portable
+            rustflags: ""
+            args: --release --features std,hazmat,portable
+            needs_adx: false
+          - name: debug
+            rustflags: ""
+            args: --features std,hazmat
+            needs_adx: false
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: CPU
+        env:
+          NEEDS_ADX: ${{ matrix.needs_adx }}
+        run: |
+          lscpu | grep -E 'Model name|Vendor ID|Flags' | sed -E 's/(Flags:).*/\1 .../'
+          for f in bmi2 adx; do
+            if grep -qw "$f" /proc/cpuinfo; then echo "$f: yes"; else echo "$f: no"; missing=1; fi
+          done
+          if [ "$NEEDS_ADX" = true ] && [ -n "${missing:-}" ]; then
+            echo "::error::this configuration requires a CPU with BMI2 and ADX"
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test ${{ matrix.args }}
+
+  lint:
+    name: clippy + rustfmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --features std,hazmat --all-targets -- -D warnings
+      - run: cargo clippy --features std,hazmat --all-targets -- -D warnings
+        env:
+          RUSTFLAGS: -C target-feature=+bmi2,+adx

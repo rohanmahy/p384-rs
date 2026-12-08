@@ -16,22 +16,26 @@
 //!   adds it twice. The low 6 product words stay in registers and the high ones are pushed
 //!   to the stack; six word reductions turn the low half into a value `<= p`, the high half
 //!   is added, and one masked subtraction of p yields the canonical result.
-//! * BMI2 + ADX (Broadwell+, Zen+): operand scanning interleaved with reduction (CIOS). Each row `t += a * b[i]` uses
-//!   MULX with two independent carry chains (ADCX on CF for low halves, ADOX on OF for high
-//!   halves), then one word reduction; the running value stays `< 2p` in 7 registers.
-//!   `sqr` reuses `mul`.
+//! * BMI2 + ADX (Broadwell+, Zen+): `mul` is operand scanning interleaved with reduction
+//!   (CIOS). Each row `t += a * b[i]` uses MULX with two independent carry chains (ADCX on
+//!   CF for low halves, ADOX on OF for high halves), then one word reduction; the running
+//!   value stays `< 2p` in 7 registers. `sqr` computes the 15 off-diagonal products once
+//!   (MULX rows on dual carry chains), then doubles them (ADCX chain) while adding the 6
+//!   diagonal squares (ADOX chain), and reduces like the baseline (21 multiplies and 231
+//!   instructions versus 36 and 264 for `mul(a, a)`).
 //!
 //! When `bmi2` and `adx` are enabled at compile time (e.g. `-C target-cpu=native`) only the
-//! BMI2+ADX code is built and called directly; otherwise the choice is made at run time
-//! from a cached CPUID check (see `dispatch`).
+//! BMI2+ADX code is built and called directly. Otherwise the choice is made at run time
+//! from a cached CPUID check (see `dispatch`); building with `--cfg p384_x86_no_adx` turns
+//! that check off and always uses the baseline code (for testing it on ADX hardware).
 //!
 //! The instruction sequences were produced by a small generator and checked against a
 //! flag-accurate instruction simulator (including the ADX path, which cannot run on hosts
 //! without ADX) in addition to the crate's differential tests.
 //!
 //! Register use: only the 13 general-purpose registers that may be named as asm operands
-//! (rbx/rbp are untouched). The baseline multiply pushes four words below the stack pointer
-//! and restores it before returning.
+//! (rbx/rbp are untouched). The baseline routines and the ADX squaring keep a few product
+//! words on the stack and restore the stack pointer before returning.
 
 use core::arch::asm;
 
@@ -54,21 +58,16 @@ mod dispatch {
     #[cold]
     #[inline(never)]
     fn probe() -> bool {
-        use core::arch::x86_64::{__cpuid, __cpuid_count};
-        // SAFETY: CPUID is always available on x86_64.
-        #[allow(unused_unsafe)]
-        let ok = unsafe {
-            __cpuid(0).eax >= 7 && {
-                let ebx = __cpuid_count(7, 0).ebx;
-                ebx & (1 << 8) != 0 && ebx & (1 << 19) != 0 // BMI2, ADX
-            }
-        };
+        let ok = super::cpu_has_bmi2_adx();
         LEVEL.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
         ok
     }
 
     #[inline(always)]
     fn has_adx() -> bool {
+        if cfg!(p384_x86_no_adx) {
+            return false;
+        }
         match LEVEL.load(Ordering::Relaxed) {
             0 => probe(),
             l => l == 2,
@@ -90,6 +89,20 @@ mod dispatch {
             super::adx::sqr(a)
         } else {
             super::base::sqr(a)
+        }
+    }
+}
+
+/// True iff CPUID reports both BMI2 and ADX.
+#[cfg(any(test, not(all(target_feature = "bmi2", target_feature = "adx"))))]
+fn cpu_has_bmi2_adx() -> bool {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    // SAFETY: CPUID is always available on x86_64.
+    #[allow(unused_unsafe)]
+    unsafe {
+        __cpuid(0).eax >= 7 && {
+            let ebx = __cpuid_count(7, 0).ebx;
+            ebx & (1 << 8) != 0 && ebx & (1 << 19) != 0 // BMI2, ADX
         }
     }
 }
@@ -1068,7 +1081,258 @@ mod adx {
     /// `a^2 / 2^384 mod p`.
     #[inline]
     pub(crate) fn sqr(a: &[u64; 6]) -> [u64; 6] {
-        mul(a, a)
+        let (r0, r1, r2, r3, r4, r5): (u64, u64, u64, u64, u64, u64);
+        // SAFETY: reads 48 bytes from each input pointer; all clobbered registers are declared.
+        unsafe {
+            asm!(
+                "sub rsp, 48",
+                "mov rdx, qword ptr [rsi]",
+                "mulx r8, rdi, qword ptr [rsi + 8]",
+                "mulx r9, rax, qword ptr [rsi + 16]",
+                "add r8, rax",
+                "mulx r10, rax, qword ptr [rsi + 24]",
+                "adc r9, rax",
+                "mulx r11, rax, qword ptr [rsi + 32]",
+                "adc r10, rax",
+                "mulx r12, rax, qword ptr [rsi + 40]",
+                "adc r11, rax",
+                "adc r12, 0",
+                "mov qword ptr [rsp + 0], rdi",
+                "mov rdx, qword ptr [rsi + 8]",
+                "xor r13d, r13d",
+                "mulx rcx, rax, qword ptr [rsi + 16]",
+                "adcx r9, rax",
+                "adox r10, rcx",
+                "mulx rcx, rax, qword ptr [rsi + 24]",
+                "adcx r10, rax",
+                "adox r11, rcx",
+                "mulx rcx, rax, qword ptr [rsi + 32]",
+                "adcx r11, rax",
+                "adox r12, rcx",
+                "mulx rcx, rax, qword ptr [rsi + 40]",
+                "adcx r12, rax",
+                "adox r13, rcx",
+                "adc r13, 0",
+                "mov rdx, qword ptr [rsi + 16]",
+                "xor r14d, r14d",
+                "mulx rcx, rax, qword ptr [rsi + 24]",
+                "adcx r11, rax",
+                "adox r12, rcx",
+                "mulx rcx, rax, qword ptr [rsi + 32]",
+                "adcx r12, rax",
+                "adox r13, rcx",
+                "mulx rcx, rax, qword ptr [rsi + 40]",
+                "adcx r13, rax",
+                "adox r14, rcx",
+                "adc r14, 0",
+                "mov rdx, qword ptr [rsi + 24]",
+                "xor r15d, r15d",
+                "mulx rcx, rax, qword ptr [rsi + 32]",
+                "adcx r13, rax",
+                "adox r14, rcx",
+                "mulx rcx, rax, qword ptr [rsi + 40]",
+                "adcx r14, rax",
+                "adox r15, rcx",
+                "adc r15, 0",
+                "mov rdx, qword ptr [rsi + 32]",
+                "xor edi, edi",
+                "mulx rcx, rax, qword ptr [rsi + 40]",
+                "adcx r15, rax",
+                "adox rdi, rcx",
+                "adc rdi, 0",
+                "mov qword ptr [rsp + 8], r15",
+                "mov qword ptr [rsp + 16], rdi",
+                "xor r15d, r15d",
+                "mov rdi, qword ptr [rsp + 0]",
+                "mov rdx, qword ptr [rsi]",
+                "mulx rcx, r15, rdx",
+                "adcx rdi, rdi",
+                "adox rdi, rcx",
+                "mov rdx, qword ptr [rsi + 8]",
+                "mulx rcx, rax, rdx",
+                "adcx r8, r8",
+                "adox r8, rax",
+                "adcx r9, r9",
+                "adox r9, rcx",
+                "mov rdx, qword ptr [rsi + 16]",
+                "mulx rcx, rax, rdx",
+                "adcx r10, r10",
+                "adox r10, rax",
+                "adcx r11, r11",
+                "adox r11, rcx",
+                "mov rdx, qword ptr [rsi + 24]",
+                "mulx rcx, rax, rdx",
+                "adcx r12, r12",
+                "adox r12, rax",
+                "mov qword ptr [rsp + 24], r12",
+                "adcx r13, r13",
+                "adox r13, rcx",
+                "mov qword ptr [rsp + 32], r13",
+                "mov rdx, qword ptr [rsi + 32]",
+                "mulx rcx, rax, rdx",
+                "adcx r14, r14",
+                "adox r14, rax",
+                "mov qword ptr [rsp + 40], r14",
+                "mov r12, qword ptr [rsp + 8]",
+                "adcx r12, r12",
+                "adox r12, rcx",
+                "mov rdx, qword ptr [rsi + 40]",
+                "mulx rcx, rax, rdx",
+                "mov r13, qword ptr [rsp + 16]",
+                "adcx r13, r13",
+                "adox r13, rax",
+                "mov r14, 0",
+                "adcx r14, r14",
+                "adox r14, rcx",
+                "mov rax, r15",
+                "shl rax, 32",
+                "add r15, rax",
+                "mov rcx, r15",
+                "shr rcx, 32",
+                "xor rdx, rdx",
+                "cmp r15, rax",
+                "sbb rax, rcx",
+                "sbb rcx, 0",
+                "add rcx, r15",
+                "adc rdx, 0",
+                "sub rdi, rax",
+                "sbb r8, rcx",
+                "sbb r9, rdx",
+                "sbb r10, 0",
+                "sbb r11, 0",
+                "sbb r15, 0",
+                "mov rax, rdi",
+                "shl rax, 32",
+                "add rdi, rax",
+                "mov rcx, rdi",
+                "shr rcx, 32",
+                "xor rdx, rdx",
+                "cmp rdi, rax",
+                "sbb rax, rcx",
+                "sbb rcx, 0",
+                "add rcx, rdi",
+                "adc rdx, 0",
+                "sub r8, rax",
+                "sbb r9, rcx",
+                "sbb r10, rdx",
+                "sbb r11, 0",
+                "sbb r15, 0",
+                "sbb rdi, 0",
+                "mov rax, r8",
+                "shl rax, 32",
+                "add r8, rax",
+                "mov rcx, r8",
+                "shr rcx, 32",
+                "xor rdx, rdx",
+                "cmp r8, rax",
+                "sbb rax, rcx",
+                "sbb rcx, 0",
+                "add rcx, r8",
+                "adc rdx, 0",
+                "sub r9, rax",
+                "sbb r10, rcx",
+                "sbb r11, rdx",
+                "sbb r15, 0",
+                "sbb rdi, 0",
+                "sbb r8, 0",
+                "mov rax, r9",
+                "shl rax, 32",
+                "add r9, rax",
+                "mov rcx, r9",
+                "shr rcx, 32",
+                "xor rdx, rdx",
+                "cmp r9, rax",
+                "sbb rax, rcx",
+                "sbb rcx, 0",
+                "add rcx, r9",
+                "adc rdx, 0",
+                "sub r10, rax",
+                "sbb r11, rcx",
+                "sbb r15, rdx",
+                "sbb rdi, 0",
+                "sbb r8, 0",
+                "sbb r9, 0",
+                "mov rax, r10",
+                "shl rax, 32",
+                "add r10, rax",
+                "mov rcx, r10",
+                "shr rcx, 32",
+                "xor rdx, rdx",
+                "cmp r10, rax",
+                "sbb rax, rcx",
+                "sbb rcx, 0",
+                "add rcx, r10",
+                "adc rdx, 0",
+                "sub r11, rax",
+                "sbb r15, rcx",
+                "sbb rdi, rdx",
+                "sbb r8, 0",
+                "sbb r9, 0",
+                "sbb r10, 0",
+                "mov rax, r11",
+                "shl rax, 32",
+                "add r11, rax",
+                "mov rcx, r11",
+                "shr rcx, 32",
+                "xor rdx, rdx",
+                "cmp r11, rax",
+                "sbb rax, rcx",
+                "sbb rcx, 0",
+                "add rcx, r11",
+                "adc rdx, 0",
+                "sub r15, rax",
+                "sbb rdi, rcx",
+                "sbb r8, rdx",
+                "sbb r9, 0",
+                "sbb r10, 0",
+                "sbb r11, 0",
+                "xor esi, esi",
+                "add r15, qword ptr [rsp + 24]",
+                "adc rdi, qword ptr [rsp + 32]",
+                "adc r8, qword ptr [rsp + 40]",
+                "adc r9, r12",
+                "adc r10, r13",
+                "adc r11, r14",
+                "adc rsi, 0",
+                "lea rsp, [rsp + 48]",
+                "mov r12d, 0xffffffff",
+                "sub r15, r12",
+                "mov r12, 0xffffffff00000000",
+                "sbb rdi, r12",
+                "sbb r8, -2",
+                "sbb r9, -1",
+                "sbb r10, -1",
+                "sbb r11, -1",
+                "sbb rsi, 0",
+                "sbb rsi, rsi",
+                "mov r12, rsi",
+                "shr r12, 32",
+                "mov r13, rsi",
+                "shl r13, 32",
+                "lea r14, [rsi + rsi]",
+                "add r15, r12",
+                "adc rdi, r13",
+                "adc r8, r14",
+                "adc r9, rsi",
+                "adc r10, rsi",
+                "adc r11, rsi",
+                out("rax") _,
+                out("rcx") _,
+                out("rdx") _,
+                inout("rsi") a.as_ptr() => _,
+                out("rdi") r1,
+                out("r8") r2,
+                out("r9") r3,
+                out("r10") r4,
+                out("r11") r5,
+                out("r12") _,
+                out("r13") _,
+                out("r14") _,
+                out("r15") r0,
+                options(pure, readonly),
+            );
+        }
+        [r0, r1, r2, r3, r4, r5]
     }
 }
 
@@ -1175,4 +1439,123 @@ pub(crate) fn sub(a: &[u64; 6], b: &[u64; 6]) -> [u64; 6] {
         );
     }
     [r0, r1, r2, r3, r4, r5]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::portable;
+    use super::*;
+
+    type Bin = fn(&[u64; 6], &[u64; 6]) -> [u64; 6];
+    type Un = fn(&[u64; 6]) -> [u64; 6];
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        /// Random element `< p`, biased toward all-ones / zero / short limbs.
+        fn fe(&mut self) -> [u64; 6] {
+            let mut x = [0u64; 6];
+            let mode = self.next() % 8;
+            for l in &mut x {
+                *l = match mode {
+                    0 => [
+                        0,
+                        u64::MAX,
+                        1,
+                        u64::MAX - 1,
+                        0xffff_ffff,
+                        0xffff_ffff_0000_0000,
+                    ][(self.next() % 6) as usize],
+                    1 => self.next() >> (self.next() % 64),
+                    _ => self.next(),
+                };
+            }
+            if crate::ct::lt_n(&x, &portable::P) == 0 {
+                x = crate::ct::sbb_n(&x, &portable::P).0;
+            }
+            x
+        }
+    }
+
+    fn edges() -> [[u64; 6]; 9] {
+        let p = portable::P;
+        let sub1 = |k: u64| crate::ct::sbb_n(&p, &[k, 0, 0, 0, 0, 0]).0;
+        [
+            [0; 6],
+            [1, 0, 0, 0, 0, 0],
+            sub1(1),
+            sub1(2),
+            [0xffff_ffff_0000_0001, 0xffff_ffff, 1, 0, 0, 0], // R mod p
+            [
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0x7fff_ffff_ffff_ffff,
+            ],
+            [0, 0, 0, 0, 0, 0x8000_0000_0000_0000],
+            [u64::MAX, 0, u64::MAX, 0, u64::MAX, 0],
+            [p[0], p[1], p[2] - 1, p[3], p[4], p[5]],
+        ]
+    }
+
+    fn check(name: &str, mul: Bin, sqr: Un) {
+        let e = edges();
+        for a in &e {
+            for b in &e {
+                assert_eq!(mul(a, b), portable::mul(a, b), "{name} mul {a:x?} {b:x?}");
+            }
+            assert_eq!(sqr(a), portable::sqr(a), "{name} sqr {a:x?}");
+        }
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        for _ in 0..200_000 {
+            let (a, b) = (rng.fe(), rng.fe());
+            assert_eq!(
+                mul(&a, &b),
+                portable::mul(&a, &b),
+                "{name} mul {a:x?} {b:x?}"
+            );
+            assert_eq!(sqr(&a), portable::sqr(&a), "{name} sqr {a:x?}");
+        }
+    }
+
+    /// Baseline asm against the portable reference (independent of runtime dispatch).
+    #[cfg(not(all(target_feature = "bmi2", target_feature = "adx")))]
+    #[test]
+    fn base_matches_portable() {
+        check("base", base::mul, base::sqr);
+    }
+
+    /// BMI2+ADX asm against the portable reference; skipped on CPUs without BMI2+ADX.
+    #[test]
+    fn adx_matches_portable() {
+        if !cpu_has_bmi2_adx() {
+            std::eprintln!("adx_matches_portable: CPU lacks BMI2+ADX, skipped");
+            return;
+        }
+        check("adx", adx::mul, adx::sqr);
+    }
+
+    #[test]
+    fn add_sub_match_portable() {
+        let e = edges();
+        for a in &e {
+            for b in &e {
+                assert_eq!(add(a, b), portable::add(a, b), "add {a:x?} {b:x?}");
+                assert_eq!(sub(a, b), portable::sub(a, b), "sub {a:x?} {b:x?}");
+            }
+        }
+        let mut rng = Rng(99);
+        for _ in 0..200_000 {
+            let (a, b) = (rng.fe(), rng.fe());
+            assert_eq!(add(&a, &b), portable::add(&a, &b), "add {a:x?} {b:x?}");
+            assert_eq!(sub(&a, &b), portable::sub(&a, &b), "sub {a:x?} {b:x?}");
+        }
+    }
 }
