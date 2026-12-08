@@ -1,0 +1,138 @@
+# x86_64 performance tracking.
+#
+# * Push to main: benchmark and save the results as the baseline for that commit
+#   (Actions cache, plus a 90-day artifact for history).
+# * Pull request: benchmark the PR (merged with its base), restore the saved main baseline,
+#   and post a comparison table as a PR comment and in the job summary.
+#   If no saved baseline exists (e.g. evicted), the base commit is benchmarked in the same job.
+#
+# GitHub-hosted ubuntu runners are x86_64 but may be Intel or AMD. To pin Intel hardware,
+# set the repository variable BENCH_RUNNER to a self-hosted runner label. The report shows
+# the CPU model on both sides and warns when they differ.
+
+name: Benchmarks (x86_64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-x86_64-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  BENCH_ARGS: --warm-up-time 2 --measurement-time 5 --noplot
+
+jobs:
+  bench:
+    name: x86_64 benchmarks
+    runs-on: ${{ vars.BENCH_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check machine
+        run: |
+          test "$(uname -m)" = x86_64 || { echo "::error::runner is not x86_64"; exit 1; }
+          lscpu
+
+      - name: Benchmark this commit
+        run: |
+          rm -rf target/criterion
+          # shellcheck disable=SC2086 # BENCH_ARGS is intentionally word-split
+          cargo bench --bench p384 -- $BENCH_ARGS --save-baseline head
+
+      - name: Summarize results
+        env:
+          LABEL: >-
+            ${{ github.event_name == 'pull_request'
+                && format('PR #{0} ({1}, merged with base)', github.event.pull_request.number, github.event.pull_request.head.sha)
+                || format('{0} @ {1}', github.ref_name, github.sha) }}
+        run: python3 tools/bench_compare.py collect --baseline head --out bench-head.json --label "$LABEL"
+
+      # ---------------- main: publish the baseline ----------------
+      - name: Stage baseline
+        if: github.event_name == 'push'
+        run: mkdir -p bench-baseline && cp bench-head.json bench-baseline/bench.json
+
+      - name: Save baseline to cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: bench-baseline
+          key: bench-x86_64-main-${{ github.sha }}
+
+      - name: Upload results artifact
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-x86_64-${{ github.sha }}
+          path: bench-head.json
+          retention-days: 90
+
+      # ---------------- pull request: compare with main ----------------
+      - name: Restore main baseline
+        if: github.event_name == 'pull_request'
+        id: baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: bench-baseline
+          key: bench-x86_64-main-${{ github.event.pull_request.base.sha }}
+          restore-keys: bench-x86_64-main-
+
+      - name: Benchmark base commit (no saved baseline)
+        if: github.event_name == 'pull_request' && steps.baseline.outputs.cache-matched-key == ''
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git worktree add ../base FETCH_HEAD
+          # shellcheck disable=SC2086 # BENCH_ARGS is intentionally word-split
+          (cd ../base && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo bench --bench p384 -- $BENCH_ARGS --save-baseline base)
+          mkdir -p bench-baseline
+          python3 tools/bench_compare.py collect --baseline base --out bench-baseline/bench.json \
+            --label "$BASE_REF @ $BASE_SHA (benchmarked in this job)"
+
+      - name: Compare
+        if: github.event_name == 'pull_request'
+        run: |
+          python3 tools/bench_compare.py compare bench-baseline/bench.json bench-head.json > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          cat comment.md
+
+      - name: Post PR comment
+        if: github.event_name == 'pull_request'
+        # Fork PRs get a read-only token; the job summary still has the report.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          marker='<!-- bench-x86_64 -->'
+          printf '%s\n\n' "$marker" | cat - comment.md > body.md
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+                 --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@body.md > /dev/null
+          else
+            gh pr comment "$PR" --repo "$REPO" --body-file body.md
+          fi
