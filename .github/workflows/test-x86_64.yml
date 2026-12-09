@@ -102,3 +102,4 @@ jobs:
       - run: cargo clippy --features std,hazmat --all-targets -- -D warnings
         env:
           RUSTFLAGS: -C target-feature=+bmi2,+adx
+
